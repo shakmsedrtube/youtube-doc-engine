@@ -1,50 +1,63 @@
 import json
 import os
 from google import genai
-from google.genai import types
 
-client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+OUTPUT_FILE = "blackfile_episode.json"
 
-PROMPT = """
-You are the lead investigative documentary scriptwriter for 'Black File Malayalam' (@BlackFileML).
-Create a high-RPM Malayalam documentary script in a fast-paced, data-driven Netflix / MagnatesMedia investigation style (NOT slow traditional crime storytelling).
 
-Topic rules:
-- Focus on major financial frauds, corporate collapses, tech/cyber heists, systemic loopholes, or high-stakes power plays.
-- Avoid graphic gore or sensational murder narration.
-- Start immediately with a shocking climax hook (big numbers, a sudden collapse, or a critical flaw), followed by a clear Blueprint Breakdown (how it was planned -> the system loophole -> how one mistake exposed it).
-- Include brief on-screen Dossier / Data callouts (figures, years, key terms) and English stock footage keywords for Pixabay.
+def main() -> None:
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY environment variable is not set.")
 
-Return ONLY valid JSON with this exact structure:
+    client = genai.Client(api_key=api_key)
+
+    prompt = """
+You are a documentary scriptwriter for "Black File Malayalam", a dark mystery and investigative storytelling channel in Malayalam.
+Create a gripping documentary episode on a real or historical mysterious/investigative case, incident, or secret file.
+
+Return ONLY valid JSON (no markdown fences, no extra text) with this exact structure:
 {
   "title": "Catchy Malayalam documentary title",
-  "hook": "First 10-second shocking Malayalam hook",
-  "narration_malayalam": "Full engaging Malayalam voiceover script (approx 350-500 words)",
+  "hook": "Short dramatic opening hook in Malayalam",
   "dossier_cards": [
-    {"label": "Short label", "value": "Key figure or fact"}
+    "Key clue or timeline point 1 in Malayalam",
+    "Key clue or timeline point 2 in Malayalam",
+    "Key clue or timeline point 3 in Malayalam"
   ],
-  "pixabay_queries": ["3 to 5 concise English search terms for stock videos/images"]
+  "narration_malayalam": "Full engaging Malayalam voiceover narration script (around 150-250 words) suitable for a documentary video",
+  "pixabay_keywords": [
+    "dark forest mist",
+    "old archive files",
+    "night city street"
+  ]
 }
 """
 
-def generate_episode(topic: str | None = None) -> dict:
-    user_input = (
-        f"Topic: {topic}"
-        if topic
-        else "Pick a compelling, well-documented financial fraud, corporate downfall, or systemic investigation case."
-    )
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=f"{PROMPT}\n\n{user_input}",
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.7,
-        ),
+        model="gemini-3.8-flash",
+        contents=prompt,
     )
-    return json.loads(response.text)
+
+    raw_text = (response.text or "").strip()
+
+    # Clean markdown code fences if the model includes them
+    if raw_text.startswith("```"):
+        lines = raw_text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        raw_text = "\n".join(lines).strip()
+
+    data = json.loads(raw_text)
+
+    with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+    print("Generated:", OUTPUT_FILE)
+    print("Title:", data.get("title", ""))
+
 
 if __name__ == "__main__":
-    data = generate_episode()
-    with open("blackfile_episode.json", "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    print("Saved blackfile_episode.json:", data.get("title"))
+    main()
