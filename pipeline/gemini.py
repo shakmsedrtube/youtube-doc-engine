@@ -35,6 +35,23 @@ def models_from_env() -> list[str]:
     return [m.strip() for m in raw.split(",") if m.strip()]
 
 
+def _error_detail(text: str) -> str:
+    """Short error text; for quota errors include which limit was hit and the retry delay."""
+    try:
+        err = json.loads(text).get("error", {})
+    except (ValueError, AttributeError):
+        return text[:300].replace("\n", " ")
+    msg = str(err.get("message", "")).split("\n")[0][:200]
+    extra = []
+    for d in err.get("details") or []:
+        for v in d.get("violations") or []:
+            if v.get("quotaId"):
+                extra.append(f"limit={v['quotaId']} value={v.get('quotaValue', '?')}")
+        if d.get("retryDelay"):
+            extra.append(f"retryDelay={d['retryDelay']}")
+    return f"{err.get('status', '')} {msg}" + (f" [{'; '.join(extra)}]" if extra else "")
+
+
 def _stream(model: str, api_key: str, body: dict) -> str:
     resp = requests.post(
         BASE_URL.format(model=model),
@@ -45,7 +62,7 @@ def _stream(model: str, api_key: str, body: dict) -> str:
     )
     with resp:
         if resp.status_code != 200:
-            detail = resp.text[:300].replace("\n", " ")
+            detail = _error_detail(resp.text)
             err = GeminiError(f"HTTP {resp.status_code}: {detail}")
             err.status = resp.status_code
             raise err
