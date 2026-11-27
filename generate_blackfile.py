@@ -1,98 +1,158 @@
+#!/usr/bin/env python3
+"""Black File Malayalam - episode script generator (Gemini, gemini-3.8-flash only)."""
+
 import json
 import os
+import re
+import sys
 import time
-from google import genai
-from google.genai import errors
+import urllib.error
+import urllib.request
 
+MODEL = "gemini-3.8-flash"
+API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
 OUTPUT_FILE = "blackfile_episode.json"
-MODELS_TO_TRY = [
-    "gemini-3.8-flash",
-    "gemini-flash-latest",
-    "gemini-2.5-flash",
-]
 
+MAX_RETRIES = 3
+BACKOFF_DELAYS = [3, 6, 12]  # seconds
+REQUEST_TIMEOUT = 120  # seconds per HTTP call
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
-def generate_with_retry(client: genai.Client, prompt: str) -> str:
-    last_error = None
+PROMPT_TEMPLATE = """You are the head scriptwriter of "Black File Malayalam" (ബ്ലാക്ക് ഫയൽ മലയാളം),
+a YouTube channel of investigative and mystery documentaries narrated in Malayalam.
 
-    for model_name in MODELS_TO_TRY:
-        for attempt in range(1, 4):
-            try:
-                print(f"Trying model '{model_name}' (attempt {attempt}/3)...")
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                )
-                text = (response.text or "").strip()
-                if text:
-                    print(f"Success with model '{model_name}'.")
-                    return text
-            except errors.APIError as e:
-                last_error = e
-                code = getattr(e, "code", None)
-                msg = str(e)
-                print(f"APIError on {model_name} (code={code}): {msg}")
-                if code in (503, 429, 500, 502, 504) or "503" in msg or "UNAVAILABLE" in msg:
-                    wait_seconds = 6 * attempt
-                    print(f"High demand/temporary error. Waiting {wait_seconds}s before retry...")
-                    time.sleep(wait_seconds)
-                else:
-                    break
-            except Exception as e:
-                last_error = e
-                print(f"Unexpected error on {model_name}: {e}")
-                time.sleep(5)
+Write one complete documentary episode on this topic: {topic}
 
-    raise RuntimeError(f"All models/retries failed. Last error: {last_error}")
+Style:
+- Investigative, suspenseful, cinematic storytelling in natural, spoken Malayalam (Malayalam script only, no Manglish).
+- Open with a strong cold-open hook within the first 15 seconds.
+- Build the case step by step: background, timeline, evidence, theories, unanswered questions.
+- Stay factual. Clearly separate confirmed facts from theories or speculation. Do not invent names, dates or evidence.
+- Treat victims and families respectfully; no graphic gore.
+- End with a reflective conclusion and a call to subscribe to Black File Malayalam.
 
-
-def main() -> None:
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY environment variable is not set.")
-
-    client = genai.Client(api_key=api_key)
-
-    prompt = """
-You are a documentary scriptwriter for "Black File Malayalam", a dark mystery and investigative storytelling channel in Malayalam.
-Create a gripping documentary episode on a real or historical mysterious/investigative case, incident, or secret file.
-
-Return ONLY valid JSON (no markdown fences, no extra text) with this exact structure:
-{
-  "title": "Catchy Malayalam documentary title",
-  "hook": "Short dramatic opening hook in Malayalam",
-  "dossier_cards": [
-    "Key clue or timeline point 1 in Malayalam",
-    "Key clue or timeline point 2 in Malayalam",
-    "Key clue or timeline point 3 in Malayalam"
+Return ONLY valid JSON (no markdown, no code fences) with exactly this structure:
+{{
+  "channel": "Black File Malayalam",
+  "topic": "string",
+  "title_ml": "string (Malayalam YouTube title)",
+  "title_en": "string (English YouTube title)",
+  "hook": "string (Malayalam cold-open narration)",
+  "scenes": [
+    {{
+      "scene_number": 1,
+      "section": "string (e.g. Hook, Background, Timeline, Evidence, Theories, Conclusion)",
+      "narration_ml": "string (Malayalam voice-over)",
+      "visual_description": "string (English, what to show on screen)",
+      "on_screen_text": "string (short Malayalam text overlay)",
+      "duration_seconds": 30
+    }}
   ],
-  "narration_malayalam": "Full engaging Malayalam voiceover narration script (around 150-250 words) suitable for a documentary video",
-  "pixabay_keywords": [
-    "dark forest mist",
-    "old archive files",
-    "night city street"
-  ]
-}
+  "conclusion": "string (Malayalam)",
+  "description_ml": "string (Malayalam YouTube description)",
+  "tags": ["string"],
+  "thumbnail_text": "string (short, punchy Malayalam)",
+  "sources_note": "string (which kinds of sources should be verified before publishing)"
+}}
 """
 
-    raw_text = generate_with_retry(client, prompt)
 
-    if raw_text.startswith("```"):
-        lines = raw_text.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        raw_text = "\n".join(lines).strip()
+def build_payload(topic: str) -> bytes:
+    body = {
+        "contents": [{"role": "user", "parts": [{"text": PROMPT_TEMPLATE.format(topic=topic)}]}],
+        "generationConfig": {
+            "temperature": 0.8,
+            "responseMimeType": "application/json",
+        },
+    }
+    return json.dumps(body, ensure_ascii=False).encode("utf-8")
 
-    data = json.loads(raw_text)
+
+def call_gemini(api_key: str, payload: bytes) -> dict:
+    """POST to gemini-3.8-flash with bounded retries on 429/5xx and network errors."""
+    last_error = None
+    for attempt in range(1, MAX_RETRIES + 1):
+        req = urllib.request.Request(
+            API_URL,
+            data=payload,
+            method="POST",
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", errors="replace")[:500]
+            last_error = f"HTTP {e.code}: {detail}"
+            if e.code not in RETRYABLE_STATUS and not (500 <= e.code < 600):
+                raise RuntimeError(f"Non-retryable error from {MODEL}: {last_error}") from e
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            last_error = f"Network error: {e}"
+
+        if attempt < MAX_RETRIES:
+            delay = BACKOFF_DELAYS[attempt - 1]
+            print(f"[{MODEL}] attempt {attempt}/{MAX_RETRIES} failed ({last_error}); retrying in {delay}s",
+                  file=sys.stderr)
+            time.sleep(delay)
+        else:
+            print(f"[{MODEL}] attempt {attempt}/{MAX_RETRIES} failed ({last_error})", file=sys.stderr)
+
+    raise RuntimeError(f"{MODEL} failed after {MAX_RETRIES} attempts: {last_error}")
+
+
+def extract_text(response: dict) -> str:
+    candidates = response.get("candidates") or []
+    if not candidates:
+        raise RuntimeError(f"No candidates in response: {json.dumps(response)[:500]}")
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    text = "".join(p.get("text", "") for p in parts).strip()
+    if not text:
+        reason = candidates[0].get("finishReason", "unknown")
+        raise RuntimeError(f"Empty response text (finishReason={reason})")
+    return text
+
+
+def strip_code_fences(text: str) -> str:
+    text = text.strip()
+    fenced = re.match(r"^```[a-zA-Z0-9_-]*\s*\n?(.*?)\n?```\s*$", text, re.DOTALL)
+    if fenced:
+        text = fenced.group(1).strip()
+    # Fallback: keep only the outermost JSON object if extra prose surrounds it
+    if not text.startswith("{"):
+        start, end = text.find("{"), text.rfind("}")
+        if start != -1 and end > start:
+            text = text[start:end + 1]
+    return text
+
+
+def main() -> int:
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        print("ERROR: GEMINI_API_KEY is not set.", file=sys.stderr)
+        return 1
+
+    topic = (" ".join(sys.argv[1:]).strip()
+             or os.environ.get("BLACKFILE_TOPIC", "").strip()
+             or "An unsolved mystery from Kerala")
+
+    print(f"Generating Black File Malayalam episode with {MODEL} | topic: {topic}")
+    try:
+        response = call_gemini(api_key, build_payload(topic))
+        raw = strip_code_fences(extract_text(response))
+        episode = json.loads(raw)
+    except json.JSONDecodeError as e:
+        print(f"ERROR: Model output is not valid JSON: {e}", file=sys.stderr)
+        return 1
+    except RuntimeError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
 
     with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+        json.dump(episode, f, ensure_ascii=False, indent=2)
 
-    print("Generated:", OUTPUT_FILE)
-    print("Title:", data.get("title", ""))
+    print(f"Saved {OUTPUT_FILE} ({len(episode.get('scenes', []))} scenes)")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
