@@ -90,10 +90,16 @@ def generate_json(prompt: str, temperature: float = 0.8) -> dict:
     if not api_key:
         raise GeminiError("GEMINI_API_KEY is not set")
     models = models_from_env()
-    body = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": temperature, "responseMimeType": "application/json"},
-    }
+    base_cfg = {"temperature": temperature, "responseMimeType": "application/json"}
+    # Low thinking = faster first token; includeThoughts keeps the stream alive while the
+    # model thinks (thought parts are skipped). Dropped per model if the API rejects it.
+    thinking_ok = {m: True for m in models}
+
+    def body_for(model: str) -> dict:
+        cfg = dict(base_cfg)
+        if thinking_ok.get(model, False):
+            cfg["thinkingConfig"] = {"thinkingLevel": "low", "includeThoughts": True}
+        return {"contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": cfg}
 
     started = time.monotonic()
     last = "no attempt made"
@@ -101,7 +107,14 @@ def generate_json(prompt: str, temperature: float = 0.8) -> dict:
         for model in list(models):
             log(f"[{model}] attempt {attempt}/{MAX_ATTEMPTS}")
             try:
-                return _parse_json(_stream(model, api_key, body))
+                try:
+                    return _parse_json(_stream(model, api_key, body_for(model)))
+                except GeminiError as e:
+                    if getattr(e, "status", None) == 400 and thinking_ok.get(model) and "thinking" in str(e).lower():
+                        log(f"[{model}] thinkingConfig not accepted - retrying without it")
+                        thinking_ok[model] = False
+                        return _parse_json(_stream(model, api_key, body_for(model)))
+                    raise
             except GeminiError as e:
                 last = f"{model}: {e}"
                 status = getattr(e, "status", None)
