@@ -1,6 +1,7 @@
 """Step 2: download one Pixabay clip (or photo) per scene -> output/<channel>/media/ + media.json"""
 
 import os
+import time
 from pathlib import Path
 
 import requests
@@ -13,30 +14,47 @@ IMAGE_API = "https://pixabay.com/api/"
 API_TIMEOUT = 20
 DOWNLOAD_TIMEOUT = (10, 60)
 MAX_DOWNLOAD_BYTES = 80 * 1024 * 1024
+DOWNLOAD_ATTEMPTS = 3
+DOWNLOAD_GAP = 1.5               # seconds between downloads (Pixabay CDN rate-limits bursts)
+HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                         "Chrome/124.0 Safari/537.36 youtube-doc-engine"}
 
 
 def _download(url: str, dest: Path) -> bool:
-    try:
-        with requests.get(url, stream=True, timeout=DOWNLOAD_TIMEOUT) as r:
-            r.raise_for_status()
-            size = 0
-            with open(dest, "wb") as f:
-                for chunk in r.iter_content(chunk_size=256 * 1024):
-                    size += len(chunk)
-                    if size > MAX_DOWNLOAD_BYTES:
-                        raise IOError("file too large")
-                    f.write(chunk)
-        return True
-    except (requests.RequestException, IOError) as e:
-        log(f"[media] download failed {url[:80]}: {e}")
-        dest.unlink(missing_ok=True)
-        return False
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        time.sleep(DOWNLOAD_GAP)
+        try:
+            with requests.get(url, stream=True, timeout=DOWNLOAD_TIMEOUT, headers=HEADERS) as r:
+                if r.status_code == 429 and attempt < DOWNLOAD_ATTEMPTS:
+                    try:
+                        wait = min(int(r.headers.get("Retry-After", "0")), 20)
+                    except ValueError:
+                        wait = 0
+                    wait = max(wait, 5 * attempt)
+                    log(f"[media] 429 from CDN, waiting {wait}s (attempt {attempt}/{DOWNLOAD_ATTEMPTS})")
+                    time.sleep(wait)
+                    continue
+                r.raise_for_status()
+                size = 0
+                with open(dest, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=256 * 1024):
+                        size += len(chunk)
+                        if size > MAX_DOWNLOAD_BYTES:
+                            raise IOError("file too large")
+                        f.write(chunk)
+            return True
+        except (requests.RequestException, IOError) as e:
+            log(f"[media] download failed {url[:80]}: {e}")
+            dest.unlink(missing_ok=True)
+            if attempt < DOWNLOAD_ATTEMPTS:
+                time.sleep(3 * attempt)
+    return False
 
 
 def _search(api: str, key: str, query: str, extra: dict) -> list[dict]:
     try:
         r = requests.get(api, params={"key": key, "q": query, "safesearch": "true", "per_page": 10, **extra},
-                         timeout=API_TIMEOUT)
+                         timeout=API_TIMEOUT, headers=HEADERS)
         if r.status_code in (401, 403):
             fail("Pixabay rejected the API key (check the PIXABAY_API_KEY secret).")
         r.raise_for_status()
