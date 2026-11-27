@@ -2,7 +2,8 @@
 
 Models come from the GEMINI_MODELS env var (comma separated, tried in order).
 Default is gemini-3.8-flash only. A model that answers 404 is dropped for the
-rest of the run; 429/5xx/timeouts are retried with backoff inside TOTAL_BUDGET.
+rest of the run, and so is one whose quota is exhausted (429 "quota");
+other 429/5xx/timeouts are retried with backoff inside TOTAL_BUDGET.
 """
 
 import json
@@ -106,6 +107,9 @@ def generate_json(prompt: str, temperature: float = 0.8) -> dict:
                 status = getattr(e, "status", None)
                 if status == 404:
                     log(f"[{model}] not found (404) - dropping it")
+                    models.remove(model)
+                elif status == 429 and "quota" in str(e).lower():
+                    log(f"[{model}] quota exhausted (429) - dropping it; check limits at aistudio.google.com")
                     models.remove(model)
                 elif status is not None and status not in RETRYABLE:
                     raise GeminiError(f"non-retryable: {last}") from e
