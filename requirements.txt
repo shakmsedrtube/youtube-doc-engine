@@ -1,3 +1,2 @@
-google-genai
-requests
-edge-tts
+requests>=2.31
+edge-tts>=6.1
