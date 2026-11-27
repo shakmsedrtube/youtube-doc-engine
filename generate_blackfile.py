@@ -57,6 +57,8 @@ Return ONLY valid JSON (no markdown, no code fences) with exactly this structure
     }}
   ],
   "conclusion": "string (Malayalam)",
+  "narration_malayalam": "string (the COMPLETE voice-over: hook + every scene's narration_ml + conclusion, in order, as one Malayalam text)",
+  "pixabay_queries": ["string (6-10 short ENGLISH stock-footage search terms, 1-3 words each, e.g. 'dark forest', 'old newspaper', 'police lights')"],
   "description_ml": "string (Malayalam YouTube description)",
   "tags": ["string"],
   "thumbnail_text": "string (short, punchy Malayalam)",
@@ -160,6 +162,30 @@ def strip_code_fences(text: str) -> str:
     return text
 
 
+def ensure_pipeline_fields(episode: dict) -> dict:
+    """Guarantee the fields fetch_media.py and build_blackfile_video.py read."""
+    scenes = episode.get("scenes") or []
+
+    if not str(episode.get("narration_malayalam") or "").strip():
+        parts = [episode.get("hook", "")]
+        parts += [s.get("narration_ml", "") for s in scenes if isinstance(s, dict)]
+        parts.append(episode.get("conclusion", ""))
+        episode["narration_malayalam"] = "\n\n".join(p.strip() for p in parts if p and p.strip())
+
+    queries = [q.strip() for q in episode.get("pixabay_queries") or [] if isinstance(q, str) and q.strip()]
+    if not queries:
+        for s in scenes:
+            desc = (s.get("visual_description") or "") if isinstance(s, dict) else ""
+            stop = {"a", "an", "the", "of", "at", "in", "on", "with", "and", "to", "for", "from", "by", "shot", "close", "up"}
+            words = [w for w in re.findall(r"[A-Za-z]+", desc) if w.lower() not in stop]
+            if words:
+                queries.append(" ".join(words[:3]).lower())
+    if not queries:
+        queries = ["dark night", "mystery", "old documents", "rain window", "kerala village"]
+    episode["pixabay_queries"] = list(dict.fromkeys(queries))[:10]
+    return episode
+
+
 def main() -> int:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -173,7 +199,7 @@ def main() -> int:
     log(f"Generating Black File Malayalam episode with {MODEL} | topic: {topic}")
     try:
         raw = strip_code_fences(call_gemini(api_key, build_payload(topic)))
-        episode = json.loads(raw)
+        episode = ensure_pipeline_fields(json.loads(raw))
     except json.JSONDecodeError as e:
         log(f"ERROR: Model output is not valid JSON: {e}")
         return 1
@@ -184,7 +210,8 @@ def main() -> int:
     with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
         json.dump(episode, f, ensure_ascii=False, indent=2)
 
-    log(f"Saved {OUTPUT_FILE} ({len(episode.get('scenes', []))} scenes)")
+    log(f"Saved {OUTPUT_FILE} ({len(episode.get('scenes', []))} scenes, "
+        f"{len(episode['pixabay_queries'])} media queries)")
     return 0
 
 
